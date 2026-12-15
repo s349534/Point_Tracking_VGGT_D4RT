@@ -15,16 +15,15 @@ Project 3, Advanced Machine Learning 2026/27.
 | `utils/subset_stats.py` | per-video ground-truth statistics used to select the subsets |
 | `utils/visualize.py` | qualitative plots, 2D and 3D |
 | `eval.py` | runs one model on a (sub)set, writes one CSV row of metrics per video |
-| `notebooks/01_vggt_subset_exploration.ipynb` | Colab notebook for step 3.2 with VGGT on TAP-Vid (2D) and TAPVid-3D (3D) |
+| `notebooks/01_subset_exploration.ipynb` | Colab notebook for step 3.2 (subset selection) |
 | `documentation/` | notes on the four papers (English and Italian) |
 
 ## Workflow (Lab 3)
 1. On your computer: edit the code, then `git add .`, `git commit -m "..."`, `git push`.
-2. On Colab: open `notebooks/01_vggt_subset_exploration.ipynb` (File > Open notebook > GitHub), set `REPO_URL`
+2. On Colab: open `notebooks/01_subset_exploration.ipynb` (File > Open notebook > GitHub), set `REPO_URL`
    and `DRIVE_DIR` in the first setup cell and run it. It clones the repo (or `git pull`s it),
-   clones VGGT into `/content/third_party/` and downloads TAP-Vid-DAVIS and TAPVid-3D (PStudio, DriveTrack).
-   VGGT is run on both benchmarks (2D: track head; 3D: track head + VGGT depth + intrinsics).
-3. Results (CSV, predictions) and the generated TAPVid-3D clips are stored
+   clones VGGT and OpenD4RT into `/content/third_party/`, downloads the datasets and the OpenD4RT checkpoint.
+3. Results (CSV, predictions), the slim D4RT checkpoint and the generated TAPVid-3D clips are stored
    on Google Drive (`DRIVE_DIR`), so they survive the end of the Colab session.
 
 Datasets, checkpoints and results are never committed (see `.gitignore`).

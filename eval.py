@@ -3,7 +3,7 @@
 One CSV row per video, so the results can be joined with utils/subset_stats.py
 and used to see on which kind of video a model fails.
 
-Examples (from the repo root, after the setup in notebooks/01_vggt_subset_exploration.ipynb):
+Examples (from the repo root, after the setup in notebooks/01_subset_exploration.ipynb):
   python eval.py --benchmark tapvid --data data/tapvid_davis/tapvid_davis.pkl \
       --model vggt --videos breakdance dance-twirl blackswan --out results/vggt_davis.csv
   python eval.py --benchmark tapvid3d --data data/tapvid3d --sources pstudio \
