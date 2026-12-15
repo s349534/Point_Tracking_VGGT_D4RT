@@ -1,0 +1,29 @@
+# Datasets and weights: never on GitHub (Lab 3). They are downloaded on Colab.
+data/*
+!data/.gitkeep
+checkpoints/*
+!checkpoints/.gitkeep
+*.pkl
+*.npz
+*.zip
+*.ckpt
+*.pt
+*.pth
+*.safetensors
+
+# Outputs (kept on Google Drive, see the notebook)
+results/
+wandb/
+
+# Third-party repos (cloned on Colab)
+third_party/
+
+# Course material
+project_3_Tracking_AML2026.pdf
+
+# Python / editors / OS
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.venv/
+.DS_Store

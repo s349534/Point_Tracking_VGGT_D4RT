@@ -1,0 +1,14 @@
+# torch / torchvision: use the version preinstalled on Colab.
+# VGGT and OpenD4RT are cloned into third_party/ (see notebooks/01_subset_exploration.ipynb),
+# their pinned requirements are not installed on purpose (they would downgrade Colab's torch/numpy).
+numpy
+pandas
+opencv-python-headless
+einops
+safetensors
+huggingface_hub
+pyyaml
+imageio
+matplotlib
+tqdm
+scipy
