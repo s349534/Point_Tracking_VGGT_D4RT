@@ -63,10 +63,15 @@ def main():
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--vis-thresh", type=float, default=0.5)
     ap.add_argument("--vggt-max-frames", type=int, default=32, help="VGGT window size (GPU memory)")
+    ap.add_argument("--vggt-mode", choices=["auto", "exact", "shared"], default="auto",
+                    help="exact: one VGGT pass per query frame; shared: backbone once per window, "
+                         "tracker per query frame (much faster with many query frames). "
+                         "auto: exact for TAP-Vid, shared for TAPVid-3D")
     ap.add_argument("--d4rt-repo", default="third_party/Open-d4rt")
     ap.add_argument("--d4rt-ckpt", default="checkpoints/OpenD4RT_48CLIP_9Mix_NoCropAUG")
     ap.add_argument("--d4rt-mode", choices=["chain", "anchor"], default="chain")
     args = ap.parse_args()
+    vggt_mode = args.vggt_mode if args.vggt_mode != "auto" else ("exact" if args.benchmark == "tapvid" else "shared")
 
     names = args.videos
     if args.subset_file:
@@ -103,7 +108,8 @@ def main():
         t0 = time.time()
         if args.benchmark == "tapvid":
             if args.model == "vggt":
-                tracks, occ = model.track2d(s["video"], s["query_points"], backward=args.query_mode == "strided")
+                tracks, occ = model.track2d(s["video"], s["query_points"], backward=args.query_mode == "strided",
+                                            mode=vggt_mode)
             else:
                 tracks, occ = model.track2d(s["video"], s["query_points"])
             dt = time.time() - t0
@@ -112,12 +118,17 @@ def main():
             preds = {"tracks": tracks, "occluded": occ}
         else:
             s = truncate_3d(s, args.max_video_frames)
-            xyz, vis, uv = model.track3d(s["video"], s["queries_xyt"])
+            if args.model == "vggt":
+                xyz, vis, uv = model.track3d(s["video"], s["queries_xyt"], mode=vggt_mode)
+            else:
+                xyz, vis, uv = model.track3d(s["video"], s["queries_xyt"])
             dt = time.time() - t0
             m = tapvid3d_metrics(s, xyz, vis, scalings=("median", "per_trajectory"))
             row = {"name": name, "source": s["source"], "num_frames": s["num_frames"],
                    "num_queries": len(s["queries_xyt"])}
             preds = {"tracks_XYZ": xyz, "visibility": vis, "tracks_2d": uv}
+        if args.model == "vggt":
+            row["vggt_mode"] = vggt_mode
         row.update({"model": args.model, "seconds": round(dt, 1),
                     "truncated_to": args.max_video_frames or None, **m})
         rows.append(row)

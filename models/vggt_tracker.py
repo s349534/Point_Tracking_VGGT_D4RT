@@ -11,6 +11,20 @@ Model facts this wrapper is built around (see VGGT.md):
   - depth and cameras are up to scale and each forward pass has its own scale:
     windows are rescaled to each other with the median depth ratio on the shared frame.
 
+Two modes (same outputs):
+  - "exact": one full VGGT pass (backbone + heads) per query frame and window, with the
+    query frame first in the sequence. Cost ~ (#query frames) x (#windows): fine for
+    TAP-Vid "first" queries, far too slow for TAPVid-3D (queries on ~100 different frames
+    -> hundreds of passes, ~1 h per clip).
+  - "shared": the video is split once into windows of `max_frames` frames (sharing one
+    frame); for each window the backbone, the track feature maps, depth and cameras are
+    computed ONCE. Then, for every query frame, only the light iterative tracker
+    (BaseTrackerPredictor) is run on the stored feature maps, reordered so that the query
+    frame is first (forward: t..end of window, backward: t..start of window) and chained
+    across windows through the shared frame. Cost ~ (#windows) backbone passes.
+    Difference from "exact": the backbone reference frame of a window is its first frame,
+    not the query frame.
+
 2D: track head output. 3D (adaptation, project step 3.4): 2D track + VGGT depth
 sampled at the tracked pixel + VGGT intrinsics -> unprojected into the camera frame
 of each frame, which is the frame TAPVid-3D uses for its ground truth.
@@ -174,8 +188,129 @@ class VGGTTracker:
         xy_px = _to_model_px(xy, hw, (H, W))
         return xy_px, vis > self.vis_thresh, xyz
 
+
+    # ------------------------------------------------------------ "shared" mode
+    @staticmethod
+    def _chunks(T: int, M: int) -> list[tuple[int, int]]:
+        """Windows [s, e] (inclusive) of at most M frames, consecutive windows share one frame."""
+        out, s = [], 0
+        while True:
+            e = min(s + M - 1, T - 1)
+            out.append((s, e))
+            if e == T - 1:
+                return out
+            s = e
+
+    @torch.no_grad()
+    def _encode_chunk(self, frames_u8: torch.Tensor, need_geometry: bool) -> dict:
+        """Backbone + track feature maps (+ depth, intrinsics) for one window, once."""
+        images = frames_u8.to(self.device).float().div_(255.0)[None]  # [1,S,3,h,w]
+        with torch.autocast("cuda", dtype=self.dtype, enabled=self.device.type == "cuda"):
+            tokens, ps_idx = self.model.aggregator(images)
+        out = {}
+        with torch.autocast("cuda", enabled=False):  # heads in fp32, as in VGGT.forward
+            out["fmaps"] = self.model.track_head.feature_extractor(tokens, images, ps_idx)[0]  # [S,C,h',w']
+            if need_geometry:
+                depth, _ = self.model.depth_head(tokens, images=images, patch_start_idx=ps_idx)
+                pose_enc = self.model.camera_head(tokens)[-1]
+                _, intr = self._pose_to_intri(pose_enc, images.shape[-2:])
+                out["depth"] = depth[0, ..., 0].float()  # [S,h,w]
+                out["intr"] = intr[0].float()            # [S,3,3]
+        del tokens
+        return out
+
+    @torch.no_grad()
+    def _run_tracker(self, fmaps: torch.Tensor, query_xy: np.ndarray):
+        """Only the iterative tracker. fmaps [S,C,h',w'] with the query frame first; queries [n,2] model px."""
+        head = self.model.track_head
+        q_all = torch.from_numpy(np.ascontiguousarray(query_xy)).float().to(self.device)
+        xy, vis = [], []
+        with torch.autocast("cuda", enabled=False):
+            for i in range(0, q_all.shape[0], self.query_chunk):
+                tl, v, _ = head.tracker(query_points=q_all[None, i:i + self.query_chunk], fmaps=fmaps[None], iters=head.iters)
+                xy.append(tl[-1][0].float())
+                vis.append(v[0].float())
+        return torch.cat(xy, 1).cpu().numpy(), torch.cat(vis, 1).cpu().numpy()  # [S,n,2], [S,n]
+
+    def _track_shared(self, video: np.ndarray, q_t: np.ndarray, q_xy: np.ndarray,
+                      backward: bool, need_depth: bool):
+        T, H, W = video.shape[:3]
+        frames, hw = self._prepare(video)
+        q_xy_m = _to_model_px(q_xy, (H, W), hw)
+        N = q_xy.shape[0]
+        xy = np.repeat(q_xy_m[:, None], T, axis=1)  # [N,T,2]
+        vis = np.zeros((N, T), np.float32)
+        chunks = self._chunks(T, self.max_frames) if T > 1 else []
+        depth = [None] * T
+        intr = [None] * T
+
+        def write(idx, frames_idx, o_xy, o_vis):
+            fi = np.asarray(frames_idx)
+            xy[idx[:, None], fi[None]] = o_xy.transpose(1, 0, 2)
+            vis[idx[:, None], fi[None]] = o_vis.T
+
+        # forward: a query with frame t starts in the window with s <= t < e
+        carry = np.zeros(0, int)
+        for s, e in chunks:
+            enc = self._encode_chunk(frames[s:e + 1], need_depth)
+            if need_depth:  # align this window's depth scale on the shared frame s
+                d = enc["depth"]
+                if depth[s] is not None:
+                    ref = depth[s].to(self.device)
+                    ok = (ref > 0) & (d[0] > 0)
+                    if ok.any():
+                        d = d * torch.median(ref[ok] / d[0][ok])
+                for j in range(e - s + 1):
+                    if depth[s + j] is None:
+                        depth[s + j] = d[j].float().cpu()
+                        intr[s + j] = enc["intr"][j].float().cpu()
+            groups = {s: carry}
+            for t in np.unique(q_t[(q_t >= s) & (q_t < e)]):
+                new = np.where(q_t == t)[0]
+                groups[int(t)] = np.concatenate([groups.get(int(t), np.zeros(0, int)), new])
+            for t0, idx in groups.items():
+                if len(idx) == 0:
+                    continue
+                o_xy, o_vis = self._run_tracker(enc["fmaps"][t0 - s:], xy[idx, t0])
+                write(idx, range(t0, e + 1), o_xy, o_vis)
+            carry = np.where(q_t < e)[0]  # every query already started is carried to the next window
+            del enc
+
+        # backward: a query with frame t starts in the window with s < t <= e
+        if backward and (q_t > 0).any():
+            carry = np.zeros(0, int)
+            for s, e in reversed(chunks):
+                enc = self._encode_chunk(frames[s:e + 1], need_geometry=False)
+                groups = {e: carry}
+                for t in np.unique(q_t[(q_t > s) & (q_t <= e)]):
+                    new = np.where(q_t == t)[0]
+                    groups[int(t)] = np.concatenate([groups.get(int(t), np.zeros(0, int)), new])
+                for t0, idx in groups.items():
+                    if len(idx) == 0:
+                        continue
+                    fm = enc["fmaps"][: t0 - s + 1].flip(0)  # frames t0, t0-1, ..., s
+                    o_xy, o_vis = self._run_tracker(fm, xy[idx, t0])
+                    write(idx, range(t0, s - 1, -1), o_xy, o_vis)
+                carry = np.where(q_t > s)[0]
+                del enc
+
+        vis[np.arange(N), q_t] = 1.0  # the query point is visible on its query frame by definition
+        xyz = None
+        if need_depth:
+            D = torch.stack(depth)                     # [T,h,w], one consistent scale
+            K = torch.stack(intr)                      # [T,3,3]
+            pts = torch.from_numpy(xy.transpose(1, 0, 2).copy())  # [T,N,2] model px
+            z = _bilinear(D, pts)
+            fx, fy = K[:, 0, 0, None], K[:, 1, 1, None]
+            cx, cy = K[:, 0, 2, None], K[:, 1, 2, None]
+            X = (pts[..., 0] - cx) / fx * z
+            Y = (pts[..., 1] - cy) / fy * z
+            xyz = torch.stack([X, Y, z], -1).numpy().transpose(1, 0, 2)  # [N,T,3]
+        xy_px = _to_model_px(xy, hw, (H, W))
+        return xy_px, vis > self.vis_thresh, xyz
+
     # --------------------------------------------------------------- public API
-    def track2d(self, video: np.ndarray, query_points: np.ndarray, backward: bool = False):
+    def track2d(self, video: np.ndarray, query_points: np.ndarray, backward: bool = False, mode: str = "exact"):
         """TAP-Vid convention. video uint8 [T,H,W,3]; query_points [N,3] as [t,y,x] px.
 
         backward=False is enough for query_mode='first' (frames before the query are
@@ -183,14 +318,16 @@ class VGGTTracker:
         Returns tracks [N,T,2] ([x,y] px of the input video) and occluded [N,T]."""
         q_t = np.round(query_points[:, 0]).astype(int)
         q_xy = query_points[:, [2, 1]]
-        tracks, visible, _ = self._track(video, q_t, q_xy, backward=backward, need_depth=False)
+        track = self._track_shared if mode == "shared" else self._track
+        tracks, visible, _ = track(video, q_t, q_xy, backward=backward, need_depth=False)
         return tracks, ~visible
 
-    def track3d(self, video: np.ndarray, queries_xyt: np.ndarray):
+    def track3d(self, video: np.ndarray, queries_xyt: np.ndarray, mode: str = "shared"):
         """TAPVid-3D convention. queries_xyt [N,3] as (x, y, t) px of the original video.
 
         Returns tracks_xyz [T,N,3] (camera frame of each frame, VGGT scale: TAPVid-3D
         median scaling handles the global factor), visibility [T,N] and tracks_2d [T,N,2]."""
         q_t = np.round(queries_xyt[:, 2]).astype(int)
-        tracks, visible, xyz = self._track(video, q_t, queries_xyt[:, :2], backward=True, need_depth=True)
+        track = self._track_shared if mode == "shared" else self._track
+        tracks, visible, xyz = track(video, q_t, queries_xyt[:, :2], backward=True, need_depth=True)
         return xyz.transpose(1, 0, 2), visible.T, tracks.transpose(1, 0, 2)
