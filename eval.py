@@ -16,6 +16,9 @@ Examples (from the repo root, after the setup in the notebooks):
       --model vggt --out results/vggt_80.csv
   python eval.py --benchmark tapvid --data ... --num-frames 25 --query-mode frame0 \
       --subset-file subsets/subset_2d.txt --model baselines --out results/baselines_subset.csv
+  python eval.py --benchmark tapvid --data ... --num-frames 25 --query-mode frame0 \
+      --subset-file subsets/subset_2d.txt --model d4rt --d4rt-repo third_party/Open-d4rt \
+      --d4rt-ckpt checkpoints/OpenD4RT_32CLIP_slim --d4rt-no-amp --out results/d4rt_subset.csv
   python eval.py --benchmark tapvid3d --data data/tapvid3d --sources pstudio \
       --model d4rt --d4rt-repo third_party/Open-d4rt \
       --d4rt-ckpt checkpoints/OpenD4RT_48CLIP_9Mix_NoCropAUG --out results/d4rt_pstudio.csv
@@ -40,7 +43,7 @@ def build_model(args):
     if args.model == "d4rt":
         from models.d4rt_tracker import D4RTTracker
         return D4RTTracker(repo_dir=args.d4rt_repo, ckpt_dir=args.d4rt_ckpt, device=args.device,
-                           vis_thresh=args.vis_thresh, mode=args.d4rt_mode)
+                           vis_thresh=args.vis_thresh, mode=args.d4rt_mode, amp=not args.d4rt_no_amp)
     if args.model == "lk":
         from models.baselines.lk import LKTracker
         return LKTracker()
@@ -123,6 +126,8 @@ def main():
     ap.add_argument("--d4rt-repo", default="third_party/Open-d4rt")
     ap.add_argument("--d4rt-ckpt", default="checkpoints/OpenD4RT_48CLIP_9Mix_NoCropAUG")
     ap.add_argument("--d4rt-mode", choices=["chain", "anchor"], default="chain")
+    ap.add_argument("--d4rt-no-amp", action="store_true",
+                    help="run D4RT in fp32 (as the repository's own inference script) instead of bf16/fp16 autocast")
     args = ap.parse_args()
     if args.benchmark == "tapvid3d" and args.model in MODELS_2D_ONLY:
         ap.error(f"--model {args.model} is a 2D baseline")

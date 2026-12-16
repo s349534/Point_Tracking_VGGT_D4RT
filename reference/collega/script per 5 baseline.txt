@@ -1,0 +1,251 @@
+import os, gc, json, pickle, urllib.request
+from typing import Iterable, Mapping, Optional, Union, Tuple
+import cv2
+import numpy as np
+import torch
+import torch.nn.functional as F
+from transformers import AutoImageProcessor, AutoModel
+
+# ==============================================================================
+# 1. CARICAMENTO SUBSET E METRICHE UFFICIALI TAP-VID
+# ==============================================================================
+with open("/content/subset_2d.json") as f:
+    subset_data = json.load(f)
+
+target_ids = set(subset_data["videos"])
+print(f"Video nel subset 2D: {len(target_ids)}")
+
+# Riga VGGT già calcolata
+vggt_stats = subset_data["stats"]
+print(f"VGGT (già pronto) -> AJ: {np.mean([r['aj'] for r in vggt_stats]):.2f}% | "
+      f"d_avg: {np.mean([r['d_avg'] for r in vggt_stats]):.2f}% | "
+      f"OA: {np.mean([r['oa'] for r in vggt_stats]):.2f}%\n")
+
+eval_script_path = "/content/evaluation_datasets.py"
+if not os.path.exists(eval_script_path):
+    urllib.request.urlretrieve(
+        "https://raw.githubusercontent.com/google-deepmind/tapnet/main/tapnet/tapvid/evaluation_datasets.py",
+        eval_script_path
+    )
+DatasetElement = dict
+with open(eval_script_path) as f:
+    src = f.read()
+exec(src[src.index("def compute_tapvid_metrics"):], globals())
+
+# ==============================================================================
+# 2. CARICAMENTO DINOV3 (ViT-S/16)
+# ==============================================================================
+device = "cuda" if torch.cuda.is_available() else "cpu"
+dino_id = "facebook/dinov3-vits16-pretrain-lvd1689m"
+
+import os
+from huggingface_hub import login
+
+try:
+    from google.colab import userdata
+    os.environ["HF_TOKEN"] = userdata.get("HF_TOKEN")
+except Exception:
+    pass
+
+if os.environ.get("HF_TOKEN"):
+    login(token=os.environ["HF_TOKEN"])
+else:
+    login()
+
+processor = AutoImageProcessor.from_pretrained(dino_id)
+dino = AutoModel.from_pretrained(dino_id).to(device).eval()
+patch_size = dino.config.patch_size
+num_prefix = 1 + getattr(dino.config, "num_register_tokens", 0)  # CLS + register tokens
+
+@torch.no_grad()
+def estrai_feature_dino(video_rgb):
+    """Restituisce mappa densa L2-normalizzata (T, D, 256, 256) su griglia TAP-Vid."""
+    # Ridimensioniamo a 512x512 (multiplo di 16 -> griglia 32x32 patch, molto più precisa)
+    inputs = processor(images=list(video_rgb), size={"height": 512, "width": 512},
+                       do_center_crop=False, return_tensors="pt").to(device)
+    out = dino(**inputs).last_hidden_state[:, num_prefix:, :]  # (T, 1024, D)
+    T_len, _, D = out.shape
+    fmap = out.transpose(1, 2).reshape(T_len, D, 512 // patch_size, 512 // patch_size)
+    fmap = F.interpolate(fmap, size=(256, 256), mode="bilinear", align_corners=False)
+    return F.normalize(fmap, dim=1)  # (T, D, 256, 256)
+
+def campiona_vettori(fmap_t, pts_xy):
+    """fmap_t: (D, 256, 256), pts_xy: (N, 2) in [0, 256] -> (N, D) L2-norm."""
+    grid = (pts_xy / 127.5) - 1.0  # normalizza in [-1, 1]
+    grid = grid.view(1, -1, 1, 2)
+    sampled = F.grid_sample(fmap_t.unsqueeze(0), grid, mode="bilinear", align_corners=True)
+    return F.normalize(sampled[0, :, :, 0].T, dim=-1)  # (N, D)
+
+def cerca_migliore(fmap_t, ref_vecs, center_xy=None, radius=None):
+    """Trova (x, y) in [0, 256] con cosine similarity massima (globale o locale)."""
+    D, H, W = fmap_t.shape
+    N = ref_vecs.shape[0]
+    flat_map = fmap_t.view(D, -1)  # (D, 256*256)
+    sim = torch.matmul(ref_vecs, flat_map).view(N, H, W)  # (N, 256, 256)
+
+    if center_xy is not None and radius is not None:
+        yy, xx = torch.meshgrid(torch.arange(H, device=device), torch.arange(W, device=device), indexing="ij")
+        mask = ((xx[None] - center_xy[:, 0:1, None])**2 + (yy[None] - center_xy[:, 1:2, None])**2) <= radius**2
+        sim = sim.masked_fill(~mask, -1e9)
+
+    best_idx = sim.view(N, -1).argmax(dim=-1)
+    by = (best_idx // W).float()
+    bx = (best_idx % W).float()
+    return torch.stack([bx, by], dim=-1)  # (N, 2)
+
+# ==============================================================================
+# 3. FUNZIONE CHE ESEGUE LE 5 BASELINE SU UN VIDEO
+# ==============================================================================
+def valuta_5_baseline(video, gt_pts_256):
+    """video: (25, H, W, 3), gt_pts_256: (N, 25, 2) -> dict di predizioni (N, 25, 2)."""
+    T, H, W, _ = video.shape
+    N = gt_pts_256.shape[0]
+    q0_256 = torch.tensor(gt_pts_256[:, 0, :], dtype=torch.float32, device=device)
+
+    # --- 1) Pyramidal Lucas-Kanade (LK) ---
+    grays = [cv2.cvtColor(f, cv2.COLOR_RGB2GRAY) for f in video]
+    lk_tracks = np.zeros((N, T, 2), dtype=np.float32)
+    lk_tracks[:, 0, :] = gt_pts_256[:, 0, :]
+    curr_pts = (gt_pts_256[:, 0, :] * np.array([W / 256.0, H / 256.0])).reshape(-1, 1, 2).astype(np.float32)
+
+    for t in range(1, T):
+        nxt_pts, status, _ = cv2.calcOpticalFlowPyrLK(
+            grays[t - 1], grays[t], curr_pts, None,
+            winSize=(21, 21), maxLevel=3,
+            criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01)
+        )
+        # Se un punto fallisce il flusso, mantiene l'ultima posizione valida
+        valid = (status.flatten() == 1)
+        curr_pts[valid] = nxt_pts[valid]
+        curr_pts[:, 0, 0] = np.clip(curr_pts[:, 0, 0], 0, W - 1)
+        curr_pts[:, 0, 1] = np.clip(curr_pts[:, 0, 1], 0, H - 1)
+        lk_tracks[:, t, :] = curr_pts[:, 0, :] * np.array([256.0 / W, 256.0 / H])
+
+    # Estrazione feature DINOv3 (condivisa tra le 4 baseline successive)
+    fmaps = estrai_feature_dino(video)  # (T, D, 256, 256)
+    f0 = campiona_vettori(fmaps[0], q0_256)
+
+    # --- 2) DINOv3 feature-similarity matching (globale) ---
+    dino_sim = torch.zeros((N, T, 2), device=device)
+    dino_sim[:, 0] = q0_256
+    for t in range(1, T):
+        dino_sim[:, t] = cerca_migliore(fmaps[t], f0)
+
+    # --- 3) DINOv3 prototype-based matching (EMA alpha=0.8) ---
+    dino_proto = torch.zeros((N, T, 2), device=device)
+    dino_proto[:, 0] = q0_256
+    proto = f0.clone()
+    for t in range(1, T):
+        pred_t = cerca_migliore(fmaps[t], proto)
+        dino_proto[:, t] = pred_t
+        feat_t = campiona_vettori(fmaps[t], pred_t)
+        proto = F.normalize(0.8 * proto + 0.2 * feat_t, dim=-1)
+
+    # --- 4) LK + DINOv3 (raffinamento locale r=16px attorno a LK) ---
+    lk_dino = torch.zeros((N, T, 2), device=device)
+    lk_dino[:, 0] = q0_256
+    lk_tensor = torch.tensor(lk_tracks, device=device)
+    for t in range(1, T):
+        lk_dino[:, t] = cerca_migliore(fmaps[t], f0, center_xy=lk_tensor[:, t], radius=16.0)
+
+    # --- 5) DINOv3 + Constant Velocity (ricerca locale r=20px) ---
+    dino_cv = torch.zeros((N, T, 2), device=device)
+    dino_cv[:, 0] = q0_256
+    dino_cv[:, 1] = cerca_migliore(fmaps[1], f0)
+    for t in range(2, T):
+        v_est = dino_cv[:, t - 1] - dino_cv[:, t - 2]
+        pred_center = torch.clamp(dino_cv[:, t - 1] + v_est, 0.0, 255.0)
+        dino_cv[:, t] = cerca_migliore(fmaps[t], f0, center_xy=pred_center, radius=20.0)
+
+    return {
+        "LK": lk_tracks,
+        "DINOv3-Sim": dino_sim.cpu().numpy(),
+        "DINOv3-Proto": dino_proto.cpu().numpy(),
+        "LK+DINOv3": lk_dino.cpu().numpy(),
+        "DINOv3+ConstVel": dino_cv.cpu().numpy(),
+    }
+
+# ==============================================================================
+# 4. ESECUZIONE SEQUENZIALE SU DAVIS E RGB-STACKING
+# ==============================================================================
+metodi = ["LK", "DINOv3-Sim", "DINOv3-Proto", "LK+DINOv3", "DINOv3+ConstVel"]
+metriche_per_metodo = {m: [] for m in metodi}
+SAMPLE_Q5 = "DAVIS/parkour"  # Video da salvare per il confronto qualitativo Q5
+
+def processa_dataset(items_iter, prefix):
+    for key, sample in items_iter:
+        vid_id = f"{prefix}/{key}"
+        if vid_id not in target_ids:
+            continue
+
+        idxs = np.linspace(0, len(sample["video"]) - 1, 25, dtype=int)
+        video = sample["video"][idxs]
+        points = sample["points"][:, idxs, :]
+        occluded = sample["occluded"][:, idxs]
+
+        vis0 = ~occluded[:, 0]
+        gt_pts = points[vis0].copy()
+        gt_occ = occluded[vis0]
+        if gt_pts.max() > 1.0:
+            gt_pts = gt_pts / np.array([video.shape[2], video.shape[1]])
+        gt_pts_256 = gt_pts * 256.0
+
+        preds_dict = valuta_5_baseline(video, gt_pts_256)
+
+        if vid_id == SAMPLE_Q5:
+            np.savez("/content/q5_tracks_parte1.npz", video=video, gt_pts_256=gt_pts_256,
+                     gt_occ=gt_occ, **preds_dict)
+
+        N = gt_pts_256.shape[0]
+        q_tyx = np.zeros((1, N, 3), dtype=np.float32)
+        q_tyx[0, :, 1] = gt_pts_256[:, 0, 1]
+        q_tyx[0, :, 2] = gt_pts_256[:, 0, 0]
+        gt_occ_b = gt_occ[None].astype(bool)
+        pr_occ_b = np.zeros_like(gt_occ_b)  # queste 5 baseline non predicono occlusioni
+
+        for m_name, trk in preds_dict.items():
+            res = compute_tapvid_metrics(
+                query_points=q_tyx, gt_occluded=gt_occ_b, gt_tracks=gt_pts_256[None],
+                pred_occluded=pr_occ_b, pred_tracks=trk[None], query_mode="first"
+            )
+            metriche_per_metodo[m_name].append({
+                "id": vid_id,
+                "aj": float(res["average_jaccard"][0] * 100.0),
+                "d_avg": float(res["average_pts_within_thresh"][0] * 100.0),
+                "oa": float(res["occlusion_accuracy"][0] * 100.0),
+            })
+        print(f"Completato: {vid_id}")
+
+# Prima DAVIS
+if not os.path.exists("/content/tapvid_davis/tapvid_davis.pkl"):
+    !wget -q -nc https://storage.googleapis.com/dm-tapnet/tapvid_davis.zip -P /content
+    !unzip -q -n /content/tapvid_davis.zip -d /content
+with open("/content/tapvid_davis/tapvid_davis.pkl", "rb") as f:
+    davis = pickle.load(f)
+processa_dataset(davis.items(), "DAVIS")
+del davis; gc.collect()
+
+# Poi RGB-Stacking
+if not os.path.exists("/content/tapvid_rgb_stacking/tapvid_rgb_stacking.pkl"):
+    !wget -q -nc https://storage.googleapis.com/dm-tapnet/tapvid_rgb_stacking.zip -P /content
+    !unzip -q -n /content/tapvid_rgb_stacking.zip -d /content
+with open("/content/tapvid_rgb_stacking/tapvid_rgb_stacking.pkl", "rb") as f:
+    rgb_stacking = pickle.load(f)
+rgb_iter = rgb_stacking.items() if isinstance(rgb_stacking, dict) else ((f"seq_{i:02d}", v) for i, v in enumerate(rgb_stacking))
+processa_dataset(rgb_iter, "RGB")
+del rgb_stacking; gc.collect()
+
+# Riepilogo e salvataggio
+riepilogo = {}
+print("\n=== RIEPILOGO 5 BASELINE (MEDIA SUI 30 VIDEO) ===")
+for m_name in metodi:
+    rows = metriche_per_metodo[m_name]
+    riepilogo[m_name] = {
+        "AJ": round(float(np.mean([r["aj"] for r in rows])), 2),
+        "d_avg": round(float(np.mean([r["d_avg"] for r in rows])), 2),
+        "OA": round(float(np.mean([r["oa"] for r in rows])), 2),
+    }
+    print(f"{m_name:<18} | AJ: {riepilogo[m_name]['AJ']:>5.2f}% | d_avg: {riepilogo[m_name]['d_avg']:>5.2f}% | OA: {riepilogo[m_name]['OA']:>5.2f}%")
+
+with open("/content/risultati_33_parte1.json", "w") as f:
+    json.dump({"summary": riepilogo, "per_video": metriche_per_metodo}, f, indent=2)

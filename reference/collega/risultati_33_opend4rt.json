@@ -1,0 +1,189 @@
+{
+  "summary": {
+    "AJ": 30.42,
+    "d_avg": 44.59,
+    "OA": 77.12
+  },
+  "per_video": [
+    {
+      "id": "DAVIS/goat",
+      "aj": 25.32,
+      "d_avg": 47.67,
+      "oa": 57.5
+    },
+    {
+      "id": "DAVIS/car-roundabout",
+      "aj": 31.65,
+      "d_avg": 50.67,
+      "oa": 75.38
+    },
+    {
+      "id": "DAVIS/soapbox",
+      "aj": 15.37,
+      "d_avg": 29.6,
+      "oa": 65.62
+    },
+    {
+      "id": "DAVIS/parkour",
+      "aj": 9.79,
+      "d_avg": 14.79,
+      "oa": 70.0
+    },
+    {
+      "id": "DAVIS/india",
+      "aj": 39.0,
+      "d_avg": 51.54,
+      "oa": 88.33
+    },
+    {
+      "id": "DAVIS/pigs",
+      "aj": 35.29,
+      "d_avg": 48.27,
+      "oa": 86.81
+    },
+    {
+      "id": "DAVIS/gold-fish",
+      "aj": 17.23,
+      "d_avg": 35.31,
+      "oa": 60.51
+    },
+    {
+      "id": "DAVIS/paragliding-launch",
+      "aj": 20.62,
+      "d_avg": 30.68,
+      "oa": 73.78
+    },
+    {
+      "id": "DAVIS/camel",
+      "aj": 46.41,
+      "d_avg": 57.14,
+      "oa": 91.67
+    },
+    {
+      "id": "DAVIS/dog",
+      "aj": 35.01,
+      "d_avg": 48.25,
+      "oa": 84.26
+    },
+    {
+      "id": "DAVIS/bike-packing",
+      "aj": 31.71,
+      "d_avg": 47.08,
+      "oa": 84.03
+    },
+    {
+      "id": "DAVIS/shooting",
+      "aj": 27.24,
+      "d_avg": 42.69,
+      "oa": 83.96
+    },
+    {
+      "id": "DAVIS/lab-coat",
+      "aj": 34.39,
+      "d_avg": 45.23,
+      "oa": 82.83
+    },
+    {
+      "id": "DAVIS/kite-surf",
+      "aj": 40.99,
+      "d_avg": 59.82,
+      "oa": 72.28
+    },
+    {
+      "id": "DAVIS/bmx-trees",
+      "aj": 21.03,
+      "d_avg": 37.6,
+      "oa": 63.37
+    },
+    {
+      "id": "DAVIS/dance-twirl",
+      "aj": 5.03,
+      "d_avg": 30.63,
+      "oa": 32.07
+    },
+    {
+      "id": "DAVIS/car-shadow",
+      "aj": 21.99,
+      "d_avg": 31.69,
+      "oa": 52.67
+    },
+    {
+      "id": "DAVIS/libby",
+      "aj": 15.8,
+      "d_avg": 29.87,
+      "oa": 71.67
+    },
+    {
+      "id": "DAVIS/scooter-black",
+      "aj": 19.5,
+      "d_avg": 26.95,
+      "oa": 70.39
+    },
+    {
+      "id": "DAVIS/mbike-trick",
+      "aj": 43.45,
+      "d_avg": 56.52,
+      "oa": 86.33
+    },
+    {
+      "id": "DAVIS/loading",
+      "aj": 36.62,
+      "d_avg": 48.56,
+      "oa": 94.38
+    },
+    {
+      "id": "DAVIS/horsejump-high",
+      "aj": 20.9,
+      "d_avg": 28.88,
+      "oa": 97.28
+    },
+    {
+      "id": "RGB/seq_00",
+      "aj": 42.0,
+      "d_avg": 56.7,
+      "oa": 85.56
+    },
+    {
+      "id": "RGB/seq_02",
+      "aj": 35.1,
+      "d_avg": 58.2,
+      "oa": 73.75
+    },
+    {
+      "id": "RGB/seq_03",
+      "aj": 40.37,
+      "d_avg": 53.0,
+      "oa": 80.56
+    },
+    {
+      "id": "RGB/seq_14",
+      "aj": 47.97,
+      "d_avg": 56.78,
+      "oa": 81.94
+    },
+    {
+      "id": "RGB/seq_33",
+      "aj": 41.48,
+      "d_avg": 55.34,
+      "oa": 90.14
+    },
+    {
+      "id": "RGB/seq_34",
+      "aj": 42.17,
+      "d_avg": 58.92,
+      "oa": 88.19
+    },
+    {
+      "id": "RGB/seq_36",
+      "aj": 33.62,
+      "d_avg": 49.61,
+      "oa": 86.53
+    },
+    {
+      "id": "RGB/seq_49",
+      "aj": 35.61,
+      "d_avg": 49.75,
+      "oa": 81.94
+    }
+  ]
+}

@@ -1,0 +1,214 @@
+import os
+import sys
+import gc
+import csv
+import json
+import pickle
+import shutil
+import subprocess
+import urllib.request
+from typing import Iterable, Mapping, Optional, Union, Tuple
+import numpy as np
+import torch
+from PIL import Image
+
+# ==============================================================================
+# 1. SETUP AMBIENTE, VGGT E METRICHE UFFICIALI TAP-VID
+# ==============================================================================
+if not os.path.exists("/content/vggt"):
+    subprocess.run(["git", "clone", "-q", "https://github.com/facebookresearch/vggt.git", "/content/vggt"], check=True)
+    with open("/content/vggt/requirements.txt") as f_in, open("/content/req_notorch.txt", "w") as f_out:
+        for line in f_in:
+            if not line.strip().startswith(("torch", "torchvision")):
+                f_out.write(line)
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", "/content/req_notorch.txt"], check=True)
+
+if "/content/vggt" not in sys.path:
+    sys.path.append("/content/vggt")
+
+from vggt.models.vggt import VGGT
+from vggt.utils.load_fn import load_and_preprocess_images
+
+eval_script_path = "/content/evaluation_datasets.py"
+if not os.path.exists(eval_script_path):
+    urllib.request.urlretrieve(
+        "https://raw.githubusercontent.com/google-deepmind/tapnet/main/tapnet/tapvid/evaluation_datasets.py",
+        eval_script_path
+    )
+
+DatasetElement = dict
+with open(eval_script_path, "r") as f:
+    src = f.read()
+exec(src[src.index("def compute_tapvid_metrics"):], globals())
+
+# ==============================================================================
+# 2. CARICAMENTO VGGT-1B SU GPU
+# ==============================================================================
+device = "cuda" if torch.cuda.is_available() else "cpu"
+dtype = torch.bfloat16 if (device == "cuda" and torch.cuda.get_device_capability()[0] >= 8) else torch.float16
+
+model = VGGT.from_pretrained("facebook/VGGT-1B").to(device)
+model.eval()
+gc.collect()
+if device == "cuda":
+    torch.cuda.empty_cache()
+
+print(f"VGGT-1B pronto su {device} ({dtype}).")
+
+# ==============================================================================
+# 3. ANALISI SUGLI 80 VIDEO (DAVIS + RGB-STACKING)
+# ==============================================================================
+risultati_80 = []
+tmp_dir = "/content/tmp_frames"
+
+def analizza_blocco(items_iter, prefix):
+    for key, sample in items_iter:
+        vid_id = f"{prefix}/{key}"
+        idxs = np.linspace(0, len(sample["video"]) - 1, 25, dtype=int)
+        video = sample["video"][idxs]
+        points = sample["points"][:, idxs, :]
+        occluded = sample["occluded"][:, idxs]
+
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        os.makedirs(tmp_dir, exist_ok=True)
+
+        paths = []
+        for i, frame in enumerate(video):
+            p = f"{tmp_dir}/frame_{i:03d}.png"
+            Image.fromarray(frame).save(p)
+            paths.append(p)
+
+        imgs = load_and_preprocess_images(paths).to(device)
+        _, _, H_n, W_n = imgs.shape
+
+        vis0 = ~occluded[:, 0]
+        if vis0.sum() == 0:
+            continue
+
+        gt_pts = points[vis0].copy()
+        gt_occ = occluded[vis0]
+        if gt_pts.max() > 1.0:
+            gt_pts = gt_pts / np.array([video.shape[2], video.shape[1]])
+
+        q = gt_pts[:, 0, :] * np.array([W_n, H_n])
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=dtype):
+            preds = model(imgs, query_points=torch.tensor(q, dtype=torch.float32, device=device))
+
+        # --- Metriche ufficiali TAP-Vid ---
+        N, T = gt_pts.shape[0], gt_pts.shape[1]
+        q_tyx = np.zeros((1, N, 3), dtype=np.float32)
+        q_tyx[0, :, 1] = gt_pts[:, 0, 1] * 256.0
+        q_tyx[0, :, 2] = gt_pts[:, 0, 0] * 256.0
+
+        pr_norm = preds["track"][0].cpu().numpy() / np.array([W_n, H_n])
+        pr_tracks_256 = (np.transpose(pr_norm, (1, 0, 2)) * 256.0)[None]
+        gt_tracks_256 = (gt_pts * 256.0)[None]
+        gt_occ_batch = gt_occ[None].astype(bool)
+
+        if "vis" in preds:
+            vis_raw = preds["vis"][0].float().cpu().numpy()
+            if vis_raw.min() < 0.0 or vis_raw.max() > 1.0:
+                vis_raw = 1.0 / (1.0 + np.exp(-vis_raw))
+            pr_occ_batch = (vis_raw.T < 0.5)[None]
+        else:
+            pr_occ_batch = np.zeros_like(gt_occ_batch)
+
+        m = compute_tapvid_metrics(
+            query_points=q_tyx,
+            gt_occluded=gt_occ_batch,
+            gt_tracks=gt_tracks_256,
+            pred_occluded=pr_occ_batch,
+            pred_tracks=pr_tracks_256,
+            query_mode="first"
+        )
+        aj = float(m["average_jaccard"][0] * 100.0)
+        d_avg = float(m["average_pts_within_thresh"][0] * 100.0)
+        oa = float(m["occlusion_accuracy"][0] * 100.0)
+
+        # --- Parametri di dinamicità e occlusione ---
+        gt_norm = np.transpose(gt_pts, (1, 0, 2))
+        occ_T = gt_occ.T
+        vis_mask = ~occ_T
+        vis_mask[0] = False
+
+        vel_vec = np.diff(gt_norm * 256.0, axis=0)
+        vel_step = np.linalg.norm(vel_vec, axis=-1)
+        both_vis = (~occ_T[:-1]) & (~occ_T[1:])
+
+        vel_mean = float(vel_step[both_vis].mean()) if both_vis.any() else 0.0
+        vel_p90 = float(np.percentile(vel_step[both_vis], 90)) if both_vis.any() else 0.0
+
+        acc_step = np.linalg.norm(np.diff(vel_vec, axis=0), axis=-1)
+        three_vis = both_vis[:-1] & (~occ_T[2:])
+        acc_mean = float(acc_step[three_vis].mean()) if three_vis.any() else 0.0
+
+        pct_occ = float(occ_T[1:].mean() * 100.0)
+
+        # --- Diagnosi errore VGGT ---
+        dist_px = np.linalg.norm((pr_norm - gt_norm) * 256.0, axis=-1)
+        ever_occ = np.cumsum(occ_T, axis=0) > 0
+        err_din = float(dist_px[vis_mask & (~ever_occ)].mean()) if (vis_mask & (~ever_occ)).any() else None
+        err_occ = float(dist_px[vis_mask & ever_occ].mean()) if (vis_mask & ever_occ).any() else None
+
+        risultati_80.append({
+            "id": vid_id,
+            "vel_mean": round(vel_mean, 2),
+            "vel_p90": round(vel_p90, 2),
+            "acc_mean": round(acc_mean, 2),
+            "occ_pct": round(pct_occ, 1),
+            "err_din": round(err_din, 1) if err_din is not None else None,
+            "err_occ": round(err_occ, 1) if err_occ is not None else None,
+            "aj": round(aj, 2),
+            "d_avg": round(d_avg, 2),
+            "oa": round(oa, 2)
+        })
+
+print("Analisi DAVIS (30 video)...")
+if not os.path.exists("/content/tapvid_davis/tapvid_davis.pkl"):
+    subprocess.run(["wget", "-q", "-nc", "https://storage.googleapis.com/dm-tapnet/tapvid_davis.zip", "-P", "/content"], check=True)
+    subprocess.run(["unzip", "-q", "-n", "/content/tapvid_davis.zip", "-d", "/content"], check=True)
+
+with open("/content/tapvid_davis/tapvid_davis.pkl", "rb") as f:
+    davis = pickle.load(f)
+
+analizza_blocco(davis.items(), "DAVIS")
+del davis
+gc.collect()
+
+print("Analisi RGB-Stacking (50 video)...")
+if not os.path.exists("/content/tapvid_rgb_stacking/tapvid_rgb_stacking.pkl"):
+    subprocess.run(["wget", "-q", "-nc", "https://storage.googleapis.com/dm-tapnet/tapvid_rgb_stacking.zip", "-P", "/content"], check=True)
+    subprocess.run(["unzip", "-q", "-n", "/content/tapvid_rgb_stacking.zip", "-d", "/content"], check=True)
+
+with open("/content/tapvid_rgb_stacking/tapvid_rgb_stacking.pkl", "rb") as f:
+    rgb_stacking = pickle.load(f)
+
+rgb_iter = rgb_stacking.items() if isinstance(rgb_stacking, dict) else ((f"seq_{i:02d}", v) for i, v in enumerate(rgb_stacking))
+analizza_blocco(rgb_iter, "RGB")
+del rgb_stacking
+gc.collect()
+shutil.rmtree(tmp_dir, ignore_errors=True)
+
+# ==============================================================================
+# 4. ORDINAMENTO, SALVATAGGIO CSV E CONGELAMENTO TOP-30 SUBSET
+# ==============================================================================
+risultati_80.sort(key=lambda x: x["vel_mean"], reverse=True)
+top_30 = [r for r in risultati_80 if r["occ_pct"] <= 60.0][:30]
+
+os.makedirs("results", exist_ok=True)
+os.makedirs("subsets", exist_ok=True)
+
+with open("results/analisi_80_video_2d.csv", "w", newline="") as f:
+    writer = csv.DictWriter(f, fieldnames=risultati_80[0].keys())
+    writer.writeheader()
+    writer.writerows(risultati_80)
+
+with open("subsets/subset_2d.json", "w") as f:
+    json.dump({
+        "criterion": "Top 30 videos ranked by GT mean velocity (VEL) with %OCC <= 60%",
+        "count": len(top_30),
+        "videos": [r["id"] for r in top_30],
+        "stats": top_30
+    }, f, indent=2)
+
+print(f"\nCompletato! Salvati results/analisi_80_video_2d.csv e subsets/subset_2d.json ({len(top_30)} video).")

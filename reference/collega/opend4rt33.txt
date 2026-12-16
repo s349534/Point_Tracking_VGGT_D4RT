@@ -1,0 +1,178 @@
+import os, sys, gc, json, pickle, subprocess, urllib.request
+from typing import Iterable, Mapping, Optional, Union, Tuple
+import numpy as np
+import torch
+from huggingface_hub import hf_hub_download
+
+# ==============================================================================
+# 1. SETUP OPEND4RT E METRICHE UFFICIALI TAP-VID
+# ==============================================================================
+REPO_DIR = "/content/Open-d4rt"
+if not os.path.exists(REPO_DIR):
+    subprocess.run(["git", "clone", "-q", "https://github.com/Lijiaxin0111/Open-d4rt.git", REPO_DIR], check=True)
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", f"{REPO_DIR}/requirements.txt"], check=True)
+
+if REPO_DIR not in sys.path:
+    sys.path.insert(0, REPO_DIR)
+
+from infer_track_3d import _infer_tracks, _resize_video, _unwrap_state_dict
+from src.core import load_yaml_config
+from src.model import build_model
+
+ckpt_sub = "checkpoints/OpenD4RT_32CLIP_9Dataset_NoAUG"
+cfg_path = hf_hub_download(repo_id="Lijiaxin0111/OpenD4RT", filename=f"{ckpt_sub}/model.yaml", local_dir=REPO_DIR)
+ckpt_path = hf_hub_download(repo_id="Lijiaxin0111/OpenD4RT", filename=f"{ckpt_sub}/opend4rt.ckpt", local_dir=REPO_DIR)
+
+eval_script_path = "/content/evaluation_datasets.py"
+if not os.path.exists(eval_script_path):
+    urllib.request.urlretrieve(
+        "https://raw.githubusercontent.com/google-deepmind/tapnet/main/tapnet/tapvid/evaluation_datasets.py",
+        eval_script_path
+    )
+DatasetElement = dict
+with open(eval_script_path) as f:
+    src = f.read()
+exec(src[src.index("def compute_tapvid_metrics"):], globals())
+
+# ==============================================================================
+# 2. CARICAMENTO OPEND4RT A BASSO CONSUMO RAM (MMAP + GPU)
+# ==============================================================================
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+cfg = load_yaml_config(cfg_path)
+model_cfg = cfg.get("model", cfg)
+
+# Istanziamo il modello direttamente su GPU per non occupare RAM di sistema
+model = build_model(model_cfg).to(device)
+
+# mmap=True evita di caricare in RAM gli optimizer states del checkpoint da 14 GB
+raw_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False, mmap=True)
+state_dict = _unwrap_state_dict(raw_ckpt)
+state_dict = {k.removeprefix("module.").removeprefix("model."): v for k, v in state_dict.items()}
+
+missing, unexpected = model.load_state_dict(state_dict, strict=False)
+print(f"Checkpoint caricato -> missing keys: {len(missing)}, unexpected keys: {len(unexpected)}")
+
+del raw_ckpt, state_dict
+gc.collect()
+torch.cuda.empty_cache()
+
+model.eval()
+img_h, img_w = model_cfg["input"]["image_size"]
+print(f"OpenD4RT pronto su {device} | Input size: {img_w}x{img_h}")
+
+# ==============================================================================
+# 3. VALUTAZIONE SUI 30 VIDEO DI SUBSET_2D.JSON
+# ==============================================================================
+subset_path = "/content/subset_2d.json"
+if not os.path.exists(subset_path) and os.path.exists("subsets/subset_2d.json"):
+    subset_path = "subsets/subset_2d.json"
+
+with open(subset_path) as f:
+    subset_data = json.load(f)
+target_ids = set(subset_data["videos"])
+
+metriche_d4rt = []
+SAMPLE_Q5 = "DAVIS/parkour"
+
+def valuta_blocco_d4rt(items_iter, prefix):
+    for key, sample in items_iter:
+        vid_id = f"{prefix}/{key}"
+        if vid_id not in target_ids:
+            continue
+
+        idxs = np.linspace(0, len(sample["video"]) - 1, 25, dtype=int)
+        video = sample["video"][idxs]          # (25, H, W, 3)
+        points = sample["points"][:, idxs, :]  # (N, 25, 2)
+        occluded = sample["occluded"][:, idxs] # (N, 25)
+
+        H_orig, W_orig = video.shape[1], video.shape[2]
+        native_ar = float(W_orig) / float(H_orig)
+
+        vis0 = ~occluded[:, 0]
+        gt_pts = points[vis0].copy()
+        gt_occ = occluded[vis0]
+        if gt_pts.max() > 1.0:
+            gt_pts = gt_pts / np.array([W_orig, H_orig], dtype=np.float32)
+
+        video_256 = _resize_video(video, (img_h, img_w))
+        query_uv_norm = gt_pts[:, 0, :].astype(np.float32)
+
+        out = _infer_tracks(
+            model=model,
+            video_model_rgb=video_256,
+            native_aspect_ratio=native_ar,
+            query_uv_norm=query_uv_norm,
+            query_chunk_size=4096,
+        )
+
+        pred_uv_norm = out["tracks_uv_norm"]       # (N, 25, 2) in [0, 1]
+        pred_vis = out["tracks_visibility"]        # (N, 25) True = visibile
+
+        pred_tracks_256 = np.clip(pred_uv_norm, 0.0, 1.0) * 256.0
+        gt_pts_256 = gt_pts * 256.0
+        pred_occ = ~pred_vis
+
+        if vid_id == SAMPLE_Q5:
+            np.savez(
+                "/content/q5_tracks_opend4rt.npz",
+                video=video,
+                gt_pts_256=gt_pts_256,
+                gt_occ=gt_occ,
+                OpenD4RT=pred_tracks_256,
+                OpenD4RT_occ=pred_occ,
+            )
+
+        N = gt_pts_256.shape[0]
+        q_tyx = np.zeros((1, N, 3), dtype=np.float32)
+        q_tyx[0, :, 1] = gt_pts_256[:, 0, 1]
+        q_tyx[0, :, 2] = gt_pts_256[:, 0, 0]
+
+        res = compute_tapvid_metrics(
+            query_points=q_tyx,
+            gt_occluded=gt_occ[None].astype(bool),
+            gt_tracks=gt_pts_256[None],
+            pred_occluded=pred_occ[None].astype(bool),
+            pred_tracks=pred_tracks_256[None],
+            query_mode="first",
+        )
+        aj = float(res["average_jaccard"][0] * 100.0)
+        d_avg = float(res["average_pts_within_thresh"][0] * 100.0)
+        oa = float(res["occlusion_accuracy"][0] * 100.0)
+
+        metriche_d4rt.append({"id": vid_id, "aj": round(aj, 2), "d_avg": round(d_avg, 2), "oa": round(oa, 2)})
+        print(f"Completato: {vid_id:<22} | AJ: {aj:5.2f}% | d_avg: {d_avg:5.2f}% | OA: {oa:5.2f}%")
+
+# DAVIS
+if not os.path.exists("/content/tapvid_davis/tapvid_davis.pkl"):
+    subprocess.run(["wget", "-q", "-nc", "https://storage.googleapis.com/dm-tapnet/tapvid_davis.zip", "-P", "/content"], check=True)
+    subprocess.run(["unzip", "-q", "-n", "/content/tapvid_davis.zip", "-d", "/content"], check=True)
+with open("/content/tapvid_davis/tapvid_davis.pkl", "rb") as f:
+    davis = pickle.load(f)
+valuta_blocco_d4rt(davis.items(), "DAVIS")
+del davis; gc.collect()
+
+# RGB-Stacking
+if not os.path.exists("/content/tapvid_rgb_stacking/tapvid_rgb_stacking.pkl"):
+    subprocess.run(["wget", "-q", "-nc", "https://storage.googleapis.com/dm-tapnet/tapvid_rgb_stacking.zip", "-P", "/content"], check=True)
+    subprocess.run(["unzip", "-q", "-n", "/content/tapvid_rgb_stacking.zip", "-d", "/content"], check=True)
+with open("/content/tapvid_rgb_stacking/tapvid_rgb_stacking.pkl", "rb") as f:
+    rgb_stacking = pickle.load(f)
+rgb_iter = rgb_stacking.items() if isinstance(rgb_stacking, dict) else ((f"seq_{i:02d}", v) for i, v in enumerate(rgb_stacking))
+valuta_blocco_d4rt(rgb_iter, "RGB")
+del rgb_stacking; gc.collect()
+
+# ==============================================================================
+# 4. RIEPILOGO E SALVATAGGIO JSON
+# ==============================================================================
+summary_d4rt = {
+    "AJ": round(float(np.mean([r["aj"] for r in metriche_d4rt])), 2),
+    "d_avg": round(float(np.mean([r["d_avg"] for r in metriche_d4rt])), 2),
+    "OA": round(float(np.mean([r["oa"] for r in metriche_d4rt])), 2),
+}
+
+print("\n" + "=" * 60)
+print(f"OpenD4RT (32CLIP) -> AJ: {summary_d4rt['AJ']:.2f}% | d_avg: {summary_d4rt['d_avg']:.2f}% | OA: {summary_d4rt['OA']:.2f}%")
+print("=" * 60)
+
+with open("/content/risultati_33_opend4rt.json", "w") as f:
+    json.dump({"summary": summary_d4rt, "per_video": metriche_d4rt}, f, indent=2)
