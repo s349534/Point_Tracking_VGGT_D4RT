@@ -1,5 +1,5 @@
 # torch / torchvision: use the version preinstalled on Colab.
-# VGGT and OpenD4RT are cloned into third_party/ (see notebooks/01_subset_exploration.ipynb),
+# VGGT and OpenD4RT are cloned into third_party/ (see the setup cells of the notebooks),
 # their pinned requirements are not installed on purpose (they would downgrade Colab's torch/numpy).
 numpy
 pandas
