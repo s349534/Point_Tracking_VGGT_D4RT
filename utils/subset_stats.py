@@ -57,6 +57,55 @@ def tapvid_stats(raw: dict) -> dict:
     }
 
 
+def _after_query(query_points: np.ndarray, T: int) -> np.ndarray:
+    """[N,T] True on the frames strictly after each track's query frame."""
+    return np.arange(T)[None] > np.round(query_points[:, 0]).astype(int)[:, None]
+
+
+def clip_motion_stats(query_points: np.ndarray, target_points: np.ndarray, occluded: np.ndarray) -> dict:
+    """GT statistics of the queried tracks of one evaluated clip (pixels at 256x256, per
+    frame step of the clip, i.e. after any temporal subsampling).
+
+    With all queries on frame 0 ("frame0") these are exactly the statistics of the
+    2D VGGT analysis on 80 videos: vel_mean / vel_p90 (displacement between consecutive
+    frames where the point is visible in both), acc_mean (change of displacement over
+    3 visible frames), occ_pct (occluded share of the frames after the query frame)."""
+    occ = occluded
+    N, T = occ.shape
+    vis = ~occ
+    vel_vec = np.diff(target_points, axis=1)                # [N,T-1,2]
+    vel = np.linalg.norm(vel_vec, axis=-1)
+    both = vis[:, :-1] & vis[:, 1:]
+    acc = np.linalg.norm(np.diff(vel_vec, axis=1), axis=-1)  # [N,T-2]
+    three = both[:, :-1] & vis[:, 2:]
+    after = _after_query(query_points, T)
+    return {
+        "vel_mean": float(vel[both].mean()) if both.any() else 0.0,
+        "vel_p90": float(np.percentile(vel[both], 90)) if both.any() else 0.0,
+        "acc_mean": float(acc[three].mean()) if three.any() else 0.0,
+        "occ_pct": float(occ[after].mean() * 100.0) if after.any() else 0.0,
+    }
+
+
+def error_by_occlusion(query_points: np.ndarray, target_points: np.ndarray, occluded: np.ndarray,
+                       pred_tracks: np.ndarray) -> dict:
+    """Diagnosis of a model's 2D error (pixels at 256x256), on visible GT frames after the
+    query frame:
+      err_din  mean error while the point has never been occluded yet (pure motion)
+      err_occ  mean error after the point has been occluded at least once (re-detection)
+    None when there are no such frames."""
+    N, T = occluded.shape
+    after = _after_query(query_points, T)
+    dist = np.linalg.norm(pred_tracks - target_points, axis=-1)          # [N,T]
+    ever_occ = np.cumsum(occluded & (after | (np.arange(T)[None] == np.round(query_points[:, 0]).astype(int)[:, None])), axis=1) > 0
+    m_din = after & ~occluded & ~ever_occ
+    m_occ = after & ~occluded & ever_occ
+    return {
+        "err_din": float(dist[m_din].mean()) if m_din.any() else None,
+        "err_occ": float(dist[m_occ].mean()) if m_occ.any() else None,
+    }
+
+
 def tapvid3d_stats(s: dict) -> dict:
     """s: an item of TapVid3DDataset (decode_video=False is enough)."""
     X, vis = s["tracks_xyz"], s["visibility"]               # [T,N,3], [T,N]
@@ -113,7 +162,7 @@ def tapvid3d_stats(s: dict) -> dict:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--benchmark", choices=["tapvid", "tapvid3d"], required=True)
-    ap.add_argument("--data", required=True, help="TAP-Vid pkl, or TAPVid-3D root folder")
+    ap.add_argument("--data", required=True, nargs="+", help="TAP-Vid pkl(s), or TAPVid-3D root folder")
     ap.add_argument("--sources", nargs="+", default=["adt", "drivetrack", "pstudio"])
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
@@ -126,7 +175,7 @@ def main():
             rows.append(tapvid_stats(ds.raw(name)))
     else:
         from dataset.tapvid3d import TapVid3DDataset
-        ds = TapVid3DDataset(args.data, sources=args.sources, decode_video=False)
+        ds = TapVid3DDataset(args.data[0], sources=args.sources, decode_video=False)
         for s in ds:
             rows.append(tapvid3d_stats(s))
     df = pd.DataFrame(rows)

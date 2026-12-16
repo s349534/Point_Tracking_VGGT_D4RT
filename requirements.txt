@@ -12,3 +12,4 @@ imageio
 matplotlib
 tqdm
 scipy
+transformers>=4.56.0   # DINOv3 baselines
