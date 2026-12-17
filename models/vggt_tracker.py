@@ -78,6 +78,7 @@ class VGGTTracker:
         self.max_frames = max(2, int(max_frames))
         self.vis_thresh = vis_thresh
         self.query_chunk = query_chunk
+        self.target_size = target_size
 
     def _load(self, VGGT, model_id: str):
         """Build the model directly on the device and load the safetensors there.
@@ -104,7 +105,6 @@ class VGGTTracker:
         except Exception as e:  # different file layout on the Hub: standard path
             print(f"[VGGT] direct loading failed ({type(e).__name__}: {e}); using from_pretrained")
             return VGGT.from_pretrained(model_id).to(self.device)
-        self.target_size = target_size
 
     # ------------------------------------------------------------------ helpers
     def _model_hw(self, h: int, w: int) -> tuple[int, int]:
