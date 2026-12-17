@@ -25,6 +25,7 @@ Download (from the tapnet TAP-Vid README):
 
 from __future__ import annotations
 
+import gc
 import os
 import pickle
 from typing import Iterator, Sequence
@@ -128,6 +129,15 @@ class TapVidDataset:
         if query_mode not in QUERY_MODES:
             raise ValueError(f"Unknown query mode {query_mode}")
         paths = [pkl_path] if isinstance(pkl_path, str) else list(pkl_path)
+        self.query_mode = query_mode
+        self.resolution = resolution
+        self.max_frames = max_frames  # >0: keep only the first frames (exploration only)
+        self.num_frames = num_frames  # >0: uniform temporal sampling
+        self.keep_original = keep_original
+        wanted = set(video_names) if video_names is not None else None
+        # RAM (Colab has ~12 GB): the pickles are loaded one at a time and only the requested
+        # videos and the sampled frames are kept (a copy), then the full pickle is freed.
+        # DAVIS at full resolution + RGB-Stacking with all frames would take several GB.
         self.data = {}
         for p in paths:
             with open(p, "rb") as f:
@@ -136,16 +146,30 @@ class TapVidDataset:
             if isinstance(data, list):
                 data = {f"seq_{i:02d}": v for i, v in enumerate(data)}
             prefix = source_prefix(p)
-            self.data.update({f"{prefix}/{k}": v for k, v in data.items()})
-        self.query_mode = query_mode
-        self.resolution = resolution
-        self.max_frames = max_frames  # >0: keep only the first frames (exploration only)
-        self.num_frames = num_frames  # >0: uniform temporal sampling
-        self.keep_original = keep_original
+            for k in list(data.keys()):
+                name = f"{prefix}/{k}"
+                item = data.pop(k)
+                if wanted is None or name in wanted:
+                    self.data[name] = self._sample(item)
+                del item
+            del data
+            gc.collect()
         self.names = list(video_names) if video_names is not None else sorted(self.data.keys())
         missing = [n for n in self.names if n not in self.data]
         if missing:
             raise KeyError(f"Videos not in the pickle(s): {missing}")
+
+    def _sample(self, item: dict) -> dict:
+        """Keep only the frames of the protocol (copied, so the full video can be freed)."""
+        video = np.asarray(item["video"])
+        idx = self.frame_indices(video.shape[0])
+        full = len(idx) == video.shape[0]
+        return {
+            "video": video if full else np.ascontiguousarray(video[idx]),
+            "points": np.asarray(item["points"], dtype=np.float32)[:, idx].copy(),
+            "occluded": np.asarray(item["occluded"], dtype=bool)[:, idx].copy(),
+            "frame_indices": idx,
+        }
 
     def __len__(self) -> int:
         return len(self.names)
@@ -158,15 +182,12 @@ class TapVidDataset:
 
     def raw(self, name: str) -> dict:
         """GT at 256x256 before query sampling (used for subset statistics)."""
-        item = self.data[name]
-        video = np.asarray(item["video"])
-        idx = self.frame_indices(video.shape[0])
-        video = video[idx]
+        item = self.data[name]  # frames already sampled in __init__
+        video = item["video"]
         h, w = self.resolution
-        points = np.asarray(item["points"], dtype=np.float32)[:, idx] * np.array([w, h], dtype=np.float32)
-        occluded = np.asarray(item["occluded"], dtype=bool)[:, idx]
+        points = item["points"] * np.array([w, h], dtype=np.float32)
         out = {"name": name, "video": resize_video(video, self.resolution), "points": points,
-               "occluded": occluded, "frame_indices": idx}
+               "occluded": item["occluded"].copy(), "frame_indices": item["frame_indices"]}
         if self.keep_original:
             out["video_orig"] = video
         return out

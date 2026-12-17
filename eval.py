@@ -138,6 +138,14 @@ def main():
         with open(args.subset_file) as f:
             names = [l.strip() for l in f if l.strip() and not l.startswith("#")]
 
+    from utils.metrics import tapvid3d_metrics, tapvid_metrics
+    from utils.subset_stats import clip_motion_stats, error_by_occlusion
+
+    # model first, data second: loading the weights goes through CPU RAM (VGGT ~5 GB in fp32),
+    # so the two peaks must not add up on Colab's ~12 GB
+    model = build_model(args)
+    import gc
+    gc.collect()
     if args.benchmark == "tapvid":
         from dataset.tapvid import TapVidDataset
         ds = TapVidDataset(args.data, query_mode=args.query_mode, video_names=names,
@@ -147,10 +155,6 @@ def main():
         from dataset.tapvid3d import TapVid3DDataset
         ds = TapVid3DDataset(args.data[0], sources=args.sources, files=names)
 
-    from utils.metrics import tapvid3d_metrics, tapvid_metrics
-    from utils.subset_stats import clip_motion_stats, error_by_occlusion
-
-    model = build_model(args)
     rows = []
     done = set()
     if os.path.exists(args.out):  # resume: Colab sessions get disconnected

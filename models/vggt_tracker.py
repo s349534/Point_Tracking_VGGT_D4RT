@@ -72,12 +72,38 @@ class VGGTTracker:
 
         self._pose_to_intri = pose_encoding_to_extri_intri
         self.device = torch.device(device)
-        self.model = VGGT.from_pretrained(model_id).to(self.device).eval()
+        self.model = self._load(VGGT, model_id).eval()
         major = torch.cuda.get_device_capability()[0] if self.device.type == "cuda" else 0
         self.dtype = torch.bfloat16 if major >= 8 else torch.float16
         self.max_frames = max(2, int(max_frames))
         self.vis_thresh = vis_thresh
         self.query_chunk = query_chunk
+
+    def _load(self, VGGT, model_id: str):
+        """Build the model directly on the device and load the safetensors there.
+
+        VGGT.from_pretrained builds the 1B-parameter model on the CPU (~5 GB fp32) and loads
+        the weights on the CPU too: together with the data this filled Colab's ~12 GB of RAM.
+        Falls back to from_pretrained if the files are not the expected ones."""
+        import json
+        try:
+            from huggingface_hub import hf_hub_download
+            from safetensors.torch import load_file
+            weights = hf_hub_download(model_id, "model.safetensors")
+            try:
+                with open(hf_hub_download(model_id, "config.json")) as f:
+                    cfg = json.load(f)
+            except Exception:
+                cfg = {}
+            with torch.device(self.device):
+                model = VGGT(**cfg)
+            state = load_file(weights, device=str(self.device))
+            model.load_state_dict(state, strict=True)
+            del state
+            return model
+        except Exception as e:  # different file layout on the Hub: standard path
+            print(f"[VGGT] direct loading failed ({type(e).__name__}: {e}); using from_pretrained")
+            return VGGT.from_pretrained(model_id).to(self.device)
         self.target_size = target_size
 
     # ------------------------------------------------------------------ helpers
