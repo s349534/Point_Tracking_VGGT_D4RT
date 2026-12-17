@@ -101,7 +101,10 @@ class VGGTTracker:
             state = load_file(weights, device=str(self.device))
             model.load_state_dict(state, strict=True)
             del state
-            return model
+            # buffers created with legacy constructors (e.g. the aggregator's _resnet_mean /
+            # _resnet_std, torch.FloatTensor) ignore torch.device(...) and are not in the
+            # checkpoint: move them too (the parameters are already on the device: no copy)
+            return model.to(self.device)
         except Exception as e:  # different file layout on the Hub: standard path
             print(f"[VGGT] direct loading failed ({type(e).__name__}: {e}); using from_pretrained")
             return VGGT.from_pretrained(model_id).to(self.device)
